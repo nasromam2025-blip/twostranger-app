@@ -11,7 +11,10 @@
 - **جسر إشعارات محلية:** يربط إشعارات الويب (`window.Notification`) بإشعارات النظام المحلية أثناء عمل التطبيق.
 
 ## التحميل (Android)
-يمكنك تحميل ملف **`TwoStranger-v1.0.0.apk`** مباشرة من قسم [Releases](../../releases/latest) وتثبيته على هاتفك الأندرويد.
+يمكنك تحميل ملف **`TwoStranger-v1.0.0.apk`** مباشرة من هنا:
+**[تحميل TwoStranger-v1.0.0.apk (44 MB)](https://github.com/nasromam2025-blip/twostranger-app/raw/main/releases/TwoStranger-v1.0.0.apk)**
+
+أو من قسم [Releases](https://github.com/nasromam2025-blip/twostranger-app/releases/tag/v1.0.0).
 
 > ملاحظة: نسخة الإصدار الحالية موقّعة بمفتاح `debug` لتسهيل التثبيت والتجربة المباشرة. للنشر على Google Play يجب استبداله بمفتاح توقيع خاص (`keystore`) داخل `android/app/build.gradle.kts`.
 
