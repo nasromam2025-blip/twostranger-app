@@ -9,12 +9,13 @@
 - **معالجة انقطاع الإنترنت:** تنبيه فوري وصفحة خطأ أنيقة مع زر إعادة المحاولة.
 - **روابط آمنة وعميقة:** فتح روابط `twostranger.com` داخل التطبيق، وتحويل الروابط الخارجية للمتصفح.
 - **جسر إشعارات محلية:** يربط إشعارات الويب (`window.Notification`) بإشعارات النظام المحلية أثناء عمل التطبيق.
+- **زر الترجمة للعربية:** يترجم رسائل الغريب الظاهرة على الشاشة مباشرةً أسفل النص الأصلي، مع خيار الترجمة التلقائية للرسائل الجديدة ومترجم سريع للصق أو كتابة أي نص مع زر نسخ.
 
 ## التحميل (Android)
-يمكنك تحميل ملف **`TwoStranger-v1.0.0.apk`** مباشرة من هنا:
-**[تحميل TwoStranger-v1.0.0.apk (44 MB)](https://github.com/nasromam2025-blip/twostranger-app/raw/main/releases/TwoStranger-v1.0.0.apk)**
+يمكنك تحميل ملف **`TwoStranger-v1.1.0.apk`** مباشرة من هنا:
+**[تحميل TwoStranger-v1.1.0.apk (49 MB)](https://github.com/nasromam2025-blip/twostranger-app/raw/main/releases/TwoStranger-v1.1.0.apk)**
 
-أو من قسم [Releases](https://github.com/nasromam2025-blip/twostranger-app/releases/tag/v1.0.0).
+أو من قسم [Releases](https://github.com/nasromam2025-blip/twostranger-app/releases/tag/v1.1.0).
 
 > ملاحظة: نسخة الإصدار الحالية موقّعة بمفتاح `debug` لتسهيل التثبيت والتجربة المباشرة. للنشر على Google Play يجب استبداله بمفتاح توقيع خاص (`keystore`) داخل `android/app/build.gradle.kts`.
 

@@ -2,13 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../services/notification_service.dart';
+import '../services/translation_service.dart';
 
 const String kHomeUrl = 'https://twostranger.com/';
 const String kNextUrl = 'https://twostranger.com/next-stranger';
@@ -29,6 +30,9 @@ class _HomeWebViewScreenState extends State<HomeWebViewScreen> {
   bool _initialLoading = true;
   bool _hasError = false;
   bool _isOffline = false;
+  bool _autoTranslate = false;
+  bool _isTranslating = false;
+  bool _hasTranslationsOnPage = false;
   String _currentUrl = kHomeUrl;
   String? _errorDescription;
   DateTime? _lastBackPressed;
@@ -58,6 +62,173 @@ class _HomeWebViewScreenState extends State<HomeWebViewScreen> {
 })();
 ''';
 
+  static const String _translationBridgeScript = '''
+(function () {
+  if (window.__tsTranslateReady) return;
+  window.__tsTranslateReady = true;
+
+  const styleId = 'ts-ar-tr-style';
+  if (!document.getElementById(styleId)) {
+    const style = document.createElement('style');
+    style.id = styleId;
+    style.textContent = `
+      .ts-ar-translation {
+        display: block;
+        direction: rtl;
+        text-align: right;
+        font-size: 0.88em;
+        line-height: 1.45;
+        margin-top: 5px;
+        padding: 4px 8px;
+        border-radius: 8px;
+        border-right: 3px solid #2E8A7D;
+        background: rgba(46, 138, 125, 0.14);
+        color: inherit;
+        font-family: system-ui, -apple-system, 'Segoe UI', 'Noto Sans Arabic', sans-serif;
+        word-break: break-word;
+        white-space: pre-wrap;
+      }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  let nextId = 1;
+  let observer = null;
+  let debounceTimer = null;
+  const arabicRe = /[\\u0600-\\u06FF\\u0750-\\u077F\\u08A0-\\u08FF]/g;
+  const foreignRe = /[A-Za-z\\u00C0-\\u024F\\u0370-\\u03FF\\u0400-\\u04FF\\u0900-\\u097F\\u3040-\\u30FF\\u4E00-\\u9FFF\\uAC00-\\uD7AF]/g;
+  const skipTags = new Set([
+    'SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'PATH', 'BUTTON',
+    'INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'CODE', 'PRE'
+  ]);
+
+  function needsTranslation(text) {
+    if (!text || text.length < 2 || text.length > 700) return false;
+    if (/^https?:\\/\\/\\S+\$/i.test(text)) return false;
+    const f = text.match(foreignRe);
+    if (!f || f.length === 0) return false;
+    const a = text.match(arabicRe);
+    if (a && a.length >= f.length) return false;
+    return true;
+  }
+
+  function directText(el) {
+    let txt = '';
+    for (let i = 0; i < el.childNodes.length; i++) {
+      const n = el.childNodes[i];
+      if (n.nodeType === 3) txt += n.nodeValue;
+      else if (n.nodeType === 1 && n.tagName === 'BR') txt += ' ';
+      else if (n.nodeType === 1 && n.getAttribute('data-ts-tr') !== '1') {
+        // Skip container nodes that wrap other text elements.
+        if (n.tagName !== 'STRONG' && n.tagName !== 'EM' && n.tagName !== 'B' && n.tagName !== 'I' && n.tagName !== 'A') {
+          return '';
+        }
+        txt += n.textContent || '';
+      }
+    }
+    return txt.replace(/\\s+/g, ' ').trim();
+  }
+
+  function isVisible(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  window.__tsScanAndTranslate = function (isManual) {
+    const items = [];
+    const nodes = document.querySelectorAll('p, li, div, span, blockquote, h1, h2, h3');
+    for (let i = 0; i < nodes.length && items.length < 35; i++) {
+      const el = nodes[i];
+      if (skipTags.has(el.tagName)) continue;
+      if (el.getAttribute('data-ts-tr') === '1') continue;
+      if (el.closest('button, nav, [data-ts-tr="1"], [contenteditable="true"]')) continue;
+      if (el.querySelector('[data-ts-tr="1"]')) continue;
+      if (!isVisible(el)) continue;
+
+      const txt = directText(el);
+      if (!needsTranslation(txt)) continue;
+
+      const prevSrc = el.getAttribute('data-ts-src');
+      if (prevSrc === txt) continue;
+
+      let id = el.getAttribute('data-ts-id');
+      if (!id) {
+        id = String(nextId++);
+        el.setAttribute('data-ts-id', id);
+      }
+      el.setAttribute('data-ts-src', txt);
+      items.push({ id: id, text: txt });
+    }
+
+    if (window.TwoStrangerTranslate && window.TwoStrangerTranslate.postMessage) {
+      window.TwoStrangerTranslate.postMessage(JSON.stringify({
+        type: 'batch',
+        manual: !!isManual,
+        items: items
+      }));
+    }
+  };
+
+  window.__tsApplyTranslation = function (id, arabicText) {
+    try {
+      const el = document.querySelector('[data-ts-id="' + id + '"]');
+      if (!el || !arabicText) return;
+      const existing = el.querySelector(':scope > [data-ts-tr="1"]');
+      if (existing) {
+        existing.textContent = arabicText;
+        return;
+      }
+      const badge = document.createElement('span');
+      badge.className = 'ts-ar-translation';
+      badge.setAttribute('data-ts-tr', '1');
+      badge.setAttribute('dir', 'rtl');
+      badge.textContent = arabicText;
+      el.appendChild(badge);
+    } catch (e) {}
+  };
+
+  window.__tsClearTranslations = function () {
+    document.querySelectorAll('[data-ts-tr="1"]').forEach(function (n) { n.remove(); });
+    document.querySelectorAll('[data-ts-src]').forEach(function (n) { n.removeAttribute('data-ts-src'); });
+  };
+
+  window.__tsSetAutoTranslate = function (enabled) {
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+    clearTimeout(debounceTimer);
+    if (!enabled) return;
+
+    observer = new MutationObserver(function (mutations) {
+      let hasNewContent = false;
+      for (let i = 0; i < mutations.length; i++) {
+        const added = mutations[i].addedNodes;
+        for (let j = 0; j < added.length; j++) {
+          const n = added[j];
+          if (n.nodeType === 1 && n.getAttribute && n.getAttribute('data-ts-tr') === '1') {
+            continue;
+          }
+          hasNewContent = true;
+          break;
+        }
+        if (hasNewContent) break;
+      }
+      if (!hasNewContent) return;
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(function () {
+        window.__tsScanAndTranslate(false);
+      }, 450);
+    });
+
+    if (document.body) {
+      observer.observe(document.body, { childList: true, subtree: true });
+    }
+  };
+})();
+''';
+
   @override
   void initState() {
     super.initState();
@@ -73,6 +244,10 @@ class _HomeWebViewScreenState extends State<HomeWebViewScreen> {
         'TwoStrangerNotify',
         onMessageReceived: _handleJsNotification,
       )
+      ..addJavaScriptChannel(
+        'TwoStrangerTranslate',
+        onMessageReceived: _handleJsTranslate,
+      )
       ..setNavigationDelegate(
         NavigationDelegate(
           onProgress: (progress) {
@@ -85,10 +260,17 @@ class _HomeWebViewScreenState extends State<HomeWebViewScreen> {
               _currentUrl = url;
               _hasError = false;
               _errorDescription = null;
+              _hasTranslationsOnPage = false;
             });
           },
           onPageFinished: (url) async {
             await _controller.runJavaScript(_notificationBridgeScript);
+            await _controller.runJavaScript(_translationBridgeScript);
+            if (_autoTranslate) {
+              await _controller.runJavaScript(
+                'window.__tsSetAutoTranslate(true); window.__tsScanAndTranslate(false);',
+              );
+            }
             if (!mounted) return;
             setState(() {
               _currentUrl = url;
@@ -97,7 +279,6 @@ class _HomeWebViewScreenState extends State<HomeWebViewScreen> {
             });
           },
           onWebResourceError: (error) {
-            // Only show full-screen error for main frame load failures.
             if (error.isForMainFrame == false) return;
             if (!mounted) return;
             setState(() {
@@ -156,6 +337,305 @@ class _HomeWebViewScreenState extends State<HomeWebViewScreen> {
     } catch (_) {
       // Ignore malformed payloads from web content.
     }
+  }
+
+  Future<void> _handleJsTranslate(JavaScriptMessage message) async {
+    try {
+      final decoded = jsonDecode(message.message) as Map<String, dynamic>;
+      if (decoded['type'] != 'batch') return;
+      final isManual = decoded['manual'] == true;
+      final rawItems = (decoded['items'] as List?) ?? const [];
+
+      if (rawItems.isEmpty) {
+        if (mounted) {
+          setState(() => _isTranslating = false);
+          if (isManual) _showSnack('لا توجد رسائل جديدة تحتاج للترجمة');
+        }
+        return;
+      }
+
+      if (mounted) setState(() => _isTranslating = true);
+
+      int appliedCount = 0;
+      for (final raw in rawItems) {
+        if (raw is! Map) continue;
+        final id = raw['id']?.toString();
+        final text = raw['text']?.toString();
+        if (id == null || text == null || text.isEmpty) continue;
+
+        final translated =
+            await TranslationService.instance.translateToArabic(text);
+        if (translated == null || translated.isEmpty) continue;
+
+        final safeId = jsonEncode(id);
+        final safeAr = jsonEncode(translated);
+        await _controller.runJavaScript(
+          'window.__tsApplyTranslation($safeId, $safeAr);',
+        );
+        appliedCount += 1;
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _isTranslating = false;
+        if (appliedCount > 0) _hasTranslationsOnPage = true;
+      });
+      if (isManual) {
+        _showSnack(
+          appliedCount > 0
+              ? 'تمت ترجمة $appliedCount رسالة إلى العربية'
+              : 'تعذر الاتصال بخدمة الترجمة الآن',
+        );
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _isTranslating = false);
+      _showSnack('حدث خطأ أثناء الترجمة');
+    }
+  }
+
+  Future<void> _triggerPageTranslation() async {
+    if (_hasError || _initialLoading) return;
+    if (_isOffline) {
+      _showSnack('تحتاج اتصالاً بالإنترنت للترجمة');
+      return;
+    }
+    setState(() => _isTranslating = true);
+    try {
+      await _controller.runJavaScript(_translationBridgeScript);
+      await _controller.runJavaScript('window.__tsScanAndTranslate(true);');
+    } catch (_) {
+      if (mounted) setState(() => _isTranslating = false);
+    }
+  }
+
+  Future<void> _setAutoTranslate(bool enabled) async {
+    setState(() => _autoTranslate = enabled);
+    try {
+      await _controller.runJavaScript(_translationBridgeScript);
+      await _controller.runJavaScript(
+        'window.__tsSetAutoTranslate(${enabled ? 'true' : 'false'});',
+      );
+      if (enabled) {
+        await _triggerPageTranslation();
+      } else {
+        _showSnack('تم إيقاف الترجمة التلقائية');
+      }
+    } catch (_) {
+      // Ignore if page is not ready yet.
+    }
+  }
+
+  Future<void> _clearTranslations() async {
+    try {
+      await _controller.runJavaScript(
+        'if (window.__tsClearTranslations) window.__tsClearTranslations();',
+      );
+      if (!mounted) return;
+      setState(() => _hasTranslationsOnPage = false);
+      _showSnack('تم إخفاء الترجمات');
+    } catch (_) {
+      // Ignore if page is not ready yet.
+    }
+  }
+
+  void _showTranslationSheet() {
+    final inputCtrl = TextEditingController();
+    String? customResult;
+    bool loadingCustom = false;
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            final scheme = Theme.of(ctx).colorScheme;
+            return Directionality(
+              textDirection: TextDirection.rtl,
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  16,
+                  0,
+                  16,
+                  MediaQuery.of(ctx).viewInsets.bottom + 16,
+                ),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(
+                            Icons.translate_rounded,
+                            color: Color(0xFF2E8A7D),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            'الترجمة إلى العربية',
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.bold,
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      SwitchListTile.adaptive(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('ترجمة تلقائية للرسائل الجديدة'),
+                        subtitle: const Text(
+                          'تُترجم كل رسالة أجنبية فور ظهورها داخل الشات',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                        value: _autoTranslate,
+                        onChanged: (val) {
+                          Navigator.pop(ctx);
+                          _setAutoTranslate(val);
+                        },
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: FilledButton.icon(
+                              onPressed: () {
+                                Navigator.pop(ctx);
+                                _triggerPageTranslation();
+                              },
+                              style: FilledButton.styleFrom(
+                                backgroundColor: const Color(0xFF2E8A7D),
+                                foregroundColor: Colors.white,
+                              ),
+                              icon: const Icon(Icons.g_translate_rounded,
+                                  size: 18),
+                              label: const Text('ترجمة الشاشة الآن'),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          OutlinedButton.icon(
+                            onPressed: () {
+                              Navigator.pop(ctx);
+                              _clearTranslations();
+                            },
+                            icon: const Icon(Icons.visibility_off_outlined,
+                                size: 18),
+                            label: const Text('إخفاء'),
+                          ),
+                        ],
+                      ),
+                      const Divider(height: 24),
+                      Text(
+                        'مترجم سريع (لصق أو كتابة رسالة)',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: inputCtrl,
+                        minLines: 2,
+                        maxLines: 4,
+                        textDirection: TextDirection.ltr,
+                        decoration: InputDecoration(
+                          hintText: 'Paste or type a message...',
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      FilledButton(
+                        onPressed: loadingCustom
+                            ? null
+                            : () async {
+                                final raw = inputCtrl.text.trim();
+                                if (raw.isEmpty) return;
+                                setSheetState(() {
+                                  loadingCustom = true;
+                                  customResult = null;
+                                });
+                                final out = await TranslationService.instance
+                                    .translateToArabic(raw);
+                                if (!ctx.mounted) return;
+                                setSheetState(() {
+                                  loadingCustom = false;
+                                  customResult = out ??
+                                      (TranslationService.instance
+                                              .needsArabicTranslation(raw)
+                                          ? 'تعذرت الترجمة الآن، تحقق من الإنترنت.'
+                                          : raw);
+                                });
+                              },
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xFFD96B43),
+                          foregroundColor: Colors.white,
+                        ),
+                        child: loadingCustom
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Text('ترجم للعربية'),
+                      ),
+                      if (customResult != null) ...[
+                        const SizedBox(height: 10),
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF2E8A7D).withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color:
+                                  const Color(0xFF2E8A7D).withValues(alpha: 0.4),
+                            ),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(
+                                child: SelectableText(
+                                  customResult!,
+                                  style: const TextStyle(
+                                    fontSize: 14,
+                                    height: 1.5,
+                                  ),
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: 'نسخ الترجمة',
+                                onPressed: () async {
+                                  await Clipboard.setData(
+                                    ClipboardData(text: customResult!),
+                                  );
+                                  if (!mounted) return;
+                                  _showSnack('تم نسخ الترجمة العربية');
+                                },
+                                icon: const Icon(Icons.copy_rounded, size: 18),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    ).whenComplete(inputCtrl.dispose);
   }
 
   Future<void> _launchExternal(Uri uri) async {
@@ -231,6 +711,22 @@ class _HomeWebViewScreenState extends State<HomeWebViewScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   ListTile(
+                    leading: const Icon(
+                      Icons.translate_rounded,
+                      color: Color(0xFF2E8A7D),
+                    ),
+                    title: const Text('إعدادات الترجمة والمترجم السريع'),
+                    subtitle: Text(
+                      _autoTranslate
+                          ? 'الترجمة التلقائية مفعّلة'
+                          : 'اضغط للتحكم أو لصق نص للترجمة',
+                    ),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _showTranslationSheet();
+                    },
+                  ),
+                  ListTile(
                     leading: const Icon(Icons.share_rounded),
                     title: const Text('مشاركة التطبيق'),
                     subtitle: const Text(kHomeUrl),
@@ -249,7 +745,8 @@ class _HomeWebViewScreenState extends State<HomeWebViewScreen> {
                     title: const Text('فتح الصفحة في المتصفح'),
                     onTap: () {
                       Navigator.pop(ctx);
-                      final uri = Uri.tryParse(_currentUrl) ?? Uri.parse(kHomeUrl);
+                      final uri =
+                          Uri.tryParse(_currentUrl) ?? Uri.parse(kHomeUrl);
                       _launchExternal(uri);
                     },
                   ),
@@ -275,7 +772,7 @@ class _HomeWebViewScreenState extends State<HomeWebViewScreen> {
                       vertical: 4,
                     ),
                     child: Text(
-                      'ملاحظة خصوصية: يعمل التطبيق كغلاف آمن لموقع twostranger.com، وتُحفظ المحادثات المحلية على جهازك فقط لمدة 7 أيام كما في الموقع. الإشعارات بالخلفية عند إغلاق التطبيق تحتاج ربطاً بخادم الموقع (FCM).',
+                      'ملاحظة خصوصية: عند الضغط على زر «ترجمة»، تُرسل نصوص الرسائل غير العربية فقط لخدمة الترجمة لتحويلها للعربية.',
                       style: TextStyle(
                         fontSize: 12,
                         height: 1.5,
@@ -353,6 +850,53 @@ class _HomeWebViewScreenState extends State<HomeWebViewScreen> {
                   children: [
                     WebViewWidget(controller: _controller),
 
+                    // Subtle status chip when auto-translate or translations are active
+                    if (!_initialLoading &&
+                        !_hasError &&
+                        (_autoTranslate || _hasTranslationsOnPage))
+                      Positioned(
+                        top: 8,
+                        left: 8,
+                        child: Material(
+                          color: const Color(0xFF1C2526).withValues(alpha: 0.88),
+                          borderRadius: BorderRadius.circular(20),
+                          elevation: 3,
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(20),
+                            onTap: _showTranslationSheet,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 5,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    _autoTranslate
+                                        ? Icons.auto_awesome_rounded
+                                        : Icons.translate_rounded,
+                                    size: 14,
+                                    color: const Color(0xFF5EC2B4),
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    _autoTranslate
+                                        ? 'ترجمة تلقائية'
+                                        : 'خيارات الترجمة',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+
                     if (_hasError)
                       _ErrorView(
                         isOffline: _isOffline,
@@ -360,8 +904,7 @@ class _HomeWebViewScreenState extends State<HomeWebViewScreen> {
                         onRetry: _reload,
                       ),
 
-                    if (_initialLoading && !_hasError)
-                      const _SplashOverlay(),
+                    if (_initialLoading && !_hasError) const _SplashOverlay(),
                   ],
                 ),
               ),
@@ -377,37 +920,55 @@ class _HomeWebViewScreenState extends State<HomeWebViewScreen> {
                 top: BorderSide(color: scheme.outlineVariant, width: 0.8),
               ),
             ),
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceAround,
               children: [
-                _NavButton(
-                  icon: Icons.forum_rounded,
-                  label: 'الدردشة',
-                  active: !_isOnNextPage,
-                  activeColor: const Color(0xFF2E8A7D),
-                  onTap: () => _loadUrl(kHomeUrl),
+                Expanded(
+                  child: _NavButton(
+                    icon: Icons.forum_rounded,
+                    label: 'الدردشة',
+                    active: !_isOnNextPage,
+                    activeColor: const Color(0xFF2E8A7D),
+                    onTap: () => _loadUrl(kHomeUrl),
+                  ),
                 ),
-                _NavButton(
-                  icon: Icons.mail_outline_rounded,
-                  label: 'رسائل Next',
-                  active: _isOnNextPage,
-                  activeColor: const Color(0xFFD96B43),
-                  onTap: () => _loadUrl(kNextUrl),
+                Expanded(
+                  child: _NavButton(
+                    icon: Icons.mail_outline_rounded,
+                    label: 'Next',
+                    active: _isOnNextPage,
+                    activeColor: const Color(0xFFD96B43),
+                    onTap: () => _loadUrl(kNextUrl),
+                  ),
                 ),
-                _NavButton(
-                  icon: Icons.refresh_rounded,
-                  label: 'تحديث',
-                  active: false,
-                  activeColor: scheme.primary,
-                  onTap: _reload,
+                Expanded(
+                  child: _NavButton(
+                    icon: Icons.translate_rounded,
+                    label: 'ترجمة',
+                    active: _autoTranslate || _isTranslating,
+                    activeColor: const Color(0xFF2E8A7D),
+                    isLoading: _isTranslating,
+                    onTap: _triggerPageTranslation,
+                    onLongPress: _showTranslationSheet,
+                  ),
                 ),
-                _NavButton(
-                  icon: Icons.more_horiz_rounded,
-                  label: 'المزيد',
-                  active: false,
-                  activeColor: scheme.primary,
-                  onTap: _showMoreSheet,
+                Expanded(
+                  child: _NavButton(
+                    icon: Icons.refresh_rounded,
+                    label: 'تحديث',
+                    active: false,
+                    activeColor: scheme.primary,
+                    onTap: _reload,
+                  ),
+                ),
+                Expanded(
+                  child: _NavButton(
+                    icon: Icons.more_horiz_rounded,
+                    label: 'المزيد',
+                    active: false,
+                    activeColor: scheme.primary,
+                    onTap: _showMoreSheet,
+                  ),
                 ),
               ],
             ),
@@ -425,6 +986,8 @@ class _NavButton extends StatelessWidget {
     required this.active,
     required this.activeColor,
     required this.onTap,
+    this.onLongPress,
+    this.isLoading = false,
   });
 
   final IconData icon;
@@ -432,6 +995,8 @@ class _NavButton extends StatelessWidget {
   final bool active;
   final Color activeColor;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
+  final bool isLoading;
 
   @override
   Widget build(BuildContext context) {
@@ -440,15 +1005,31 @@ class _NavButton extends StatelessWidget {
     return InkWell(
       borderRadius: BorderRadius.circular(12),
       onTap: onTap,
+      onLongPress: onLongPress,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 22, color: color),
+            if (isLoading)
+              SizedBox(
+                width: 22,
+                height: 22,
+                child: Padding(
+                  padding: const EdgeInsets.all(2),
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: activeColor,
+                  ),
+                ),
+              )
+            else
+              Icon(icon, size: 22, color: color),
             const SizedBox(height: 2),
             Text(
               label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 11,
                 fontWeight: active ? FontWeight.w700 : FontWeight.w500,
